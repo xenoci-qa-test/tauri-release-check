@@ -1,0 +1,81 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci
+      - name: Build and sign the update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles app
+      - name: Give each chip its own file name
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir out
+          cp "src-tauri/target/$TARGET/release/bundle/macos/"*.app.tar.gz "out/app_$ARCH.app.tar.gz"
+          cp "src-tauri/target/$TARGET/release/bundle/macos/"*.app.tar.gz.sig "out/app_$ARCH.app.tar.gz.sig"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          path: files
+          merge-multiple: true
+      - name: Write latest.json
+        run: |
+          BASE="https://github.com/$GH_REPO/releases/download/$TAG"
+          jq -n \
+            --arg version "${TAG#v}" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --rawfile arm files/app_aarch64.app.tar.gz.sig \
+            --rawfile intel files/app_x86_64.app.tar.gz.sig \
+            --arg base "$BASE" \
+            '{version: $version, pub_date: $date, platforms: {
+              "darwin-aarch64": {signature: $arm, url: "\($base)/app_aarch64.app.tar.gz"},
+              "darwin-x86_64": {signature: $intel, url: "\($base)/app_x86_64.app.tar.gz"}
+            }}' > files/latest.json
+      - name: Upload everything, then publish
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes ""
+          gh release upload "$TAG" files/* --clobber
+          gh release edit "$TAG" --draft=false
