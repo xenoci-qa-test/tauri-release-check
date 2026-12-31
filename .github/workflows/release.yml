@@ -11,40 +11,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+        arch: [aarch64, x86_64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.arch }}-apple-darwin
       - run: npm ci
-      - name: Build and sign the update
+      - name: Build the app and sign the update
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri build -- --target ${{ matrix.target }} --bundles app
+        run: npm run tauri build -- --target ${{ matrix.arch }}-apple-darwin --bundles app
       - name: Give each chip its own file name
         env:
-          TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
-          mkdir out
-          cp "src-tauri/target/$TARGET/release/bundle/macos/"*.app.tar.gz "out/app_$ARCH.app.tar.gz"
-          cp "src-tauri/target/$TARGET/release/bundle/macos/"*.app.tar.gz.sig "out/app_$ARCH.app.tar.gz.sig"
-      - uses: actions/upload-artifact@v4
+          mkdir dist
+          cd "src-tauri/target/$ARCH-apple-darwin/release/bundle/macos"
+          cp *.app.tar.gz "$GITHUB_WORKSPACE/dist/app_$ARCH.app.tar.gz"
+          cp *.app.tar.gz.sig "$GITHUB_WORKSPACE/dist/app_$ARCH.app.tar.gz.sig"
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
-          path: out/
+          path: dist
           if-no-files-found: error
-          overwrite: true
-
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -56,26 +50,27 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: macos-*
-          path: files
+          path: dist
           merge-multiple: true
       - name: Write latest.json
         run: |
-          BASE="https://github.com/$GH_REPO/releases/download/$TAG"
-          jq -n \
-            --arg version "${TAG#v}" \
+          cd dist
+          test -s app_aarch64.app.tar.gz
+          test -s app_x86_64.app.tar.gz
+          jq -n --arg version "${TAG#v}" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --rawfile arm files/app_aarch64.app.tar.gz.sig \
-            --rawfile intel files/app_x86_64.app.tar.gz.sig \
-            --arg base "$BASE" \
+            --arg base "https://github.com/$GH_REPO/releases/download/$TAG" \
+            --rawfile arm app_aarch64.app.tar.gz.sig \
+            --rawfile intel app_x86_64.app.tar.gz.sig \
             '{version: $version, pub_date: $date, platforms: {
               "darwin-aarch64": {signature: $arm, url: "\($base)/app_aarch64.app.tar.gz"},
               "darwin-x86_64": {signature: $intel, url: "\($base)/app_x86_64.app.tar.gz"}
-            }}' > files/latest.json
-      - name: Upload everything, then publish
+            }}' > latest.json
+      - name: Publish the release
         run: |
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes ""
-          gh release upload "$TAG" files/* --clobber
+          gh release upload "$TAG" dist/* --clobber
           gh release edit "$TAG" --draft=false
